@@ -475,3 +475,94 @@ func TestCompareNSGoVsNSHAndRecyclerViewAndCLI(t *testing.T) {
 }
 
 func i64(v int64) string { return strconv.FormatInt(v, 10) }
+
+func TestCheckReportsUnmeasuredMetrics(t *testing.T) {
+	root := filepath.Join("..", "..")
+	path := filepath.Join(t.TempDir(), "report.json")
+	report := &Report{
+		Schema: 1, Profile: "android-device-120hz", Workload: "list-variable-fling", RefreshHz: 120,
+		Metrics: ReportMetrics{FrameTimeMs: PercentileMetrics{P50: ptr(1.0)}},
+	}
+	if err := writeReportJSON(path, report); err != nil {
+		t.Fatal(err)
+	}
+	for _, format := range []string{"text", "markdown", "json"} {
+		t.Run(format, func(t *testing.T) {
+			var out bytes.Buffer
+			if err := run(root, []string{"check", "-report", path, "-format", format}, &out); err != nil {
+				t.Fatal(err)
+			}
+			for _, metric := range []string{"frame_time_ms.p95", "frame_time_ms.p99", "rss_mb"} {
+				if !strings.Contains(out.String(), metric) {
+					t.Errorf("%s output omits unmeasured metric %s:\n%s", format, metric, &out)
+				}
+			}
+		})
+	}
+
+	for _, source := range []string{"gfxinfo", "nsgo-fps"} {
+		t.Run(source, func(t *testing.T) {
+			report.SourceFormat = source
+			if err := writeReportJSON(path, report); err != nil {
+				t.Fatal(err)
+			}
+			var out bytes.Buffer
+			err := run(root, []string{"check", "-report", path}, &out)
+			if err == nil || !strings.Contains(err.Error(), "required") {
+				t.Fatalf("check error = %v, want missing required metrics\n%s", err, &out)
+			}
+			if !strings.Contains(out.String(), "frame_time_ms.p95") {
+				t.Errorf("check output omits missing frame percentile:\n%s", &out)
+			}
+		})
+	}
+}
+
+func TestEvaluateRejectsWrongRefreshRate(t *testing.T) {
+	m, err := readBudgets(filepath.Join("..", ".."), defaultBudgetsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	report := &Report{
+		Schema: 1, Profile: "android-device-120hz", Workload: "list-variable-fling", RefreshHz: 60,
+		Metrics: ReportMetrics{FrameTimeMs: PercentileMetrics{P50: ptr(1.0)}},
+	}
+	if _, err := Evaluate(m, report); err == nil || !strings.Contains(err.Error(), "refresh_hz") {
+		t.Fatalf("Evaluate error = %v, want a refresh_hz mismatch", err)
+	}
+
+	report.RefreshHz = 119.88
+	if _, err := Evaluate(m, report); err != nil {
+		t.Fatalf("Evaluate fractional refresh rate: %v", err)
+	}
+}
+
+func TestIngestWithoutBudgetManifestRequiresExplicitDefaults(t *testing.T) {
+	tmp := t.TempDir()
+	manifest := filepath.Join(tmp, "missing.yaml")
+	trace := filepath.Join(tmp, "trace.csv")
+	if err := os.WriteFile(trace, []byte("intended_vsync_ns,actual_start_ns,actual_end_ns\n1000000000,1000050000,1002900000\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	args := []string{"ingest", "-budgets", manifest, "-profile", "android-device-120hz",
+		"-workload", "list-variable-fling", "-format", "frametimeline", "-input", trace}
+	var out bytes.Buffer
+	for _, flags := range [][]string{nil, {"-refresh-hz", "120"}, {"-mark", ""}} {
+		err := run(tmp, append(args, flags...), &out)
+		if !os.IsNotExist(err) {
+			t.Errorf("ingest %v error = %v, want a missing manifest error", flags, err)
+		}
+	}
+
+	out.Reset()
+	if err := run(tmp, append(args, "-refresh-hz", "120", "-mark", ""), &out); err != nil {
+		t.Fatalf("ingest with explicit defaults: %v", err)
+	}
+	var report Report
+	if err := json.Unmarshal(out.Bytes(), &report); err != nil {
+		t.Fatal(err)
+	}
+	if report.RefreshHz != 120 {
+		t.Errorf("report refresh rate is %v, want 120", report.RefreshHz)
+	}
+}

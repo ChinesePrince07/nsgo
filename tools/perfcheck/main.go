@@ -76,20 +76,6 @@ func run(root string, args []string, out io.Writer) error {
 			return usage()
 		}
 
-		hz := *refreshHz
-		markFilter := *mark
-		if m, err := readBudgets(root, *budgetsPath); err == nil {
-			if p, ok := m.Profiles[*profile]; ok && hz <= 0 {
-				hz = p.RefreshHz
-			}
-			if w, ok := m.Workloads[*workload]; ok && markFilter == "" {
-				markFilter = w.Mark
-			}
-		}
-		if hz <= 0 {
-			hz = 60
-		}
-
 		raw, err := os.ReadFile(*inputPath)
 		if err != nil {
 			return err
@@ -97,6 +83,42 @@ func run(root string, args []string, out io.Writer) error {
 		detected := *format
 		if detected == "auto" {
 			detected = detectInputFormat(raw)
+		}
+
+		hz := *refreshHz
+		markFilter := *mark
+		switch detected {
+		case "nsgo-fps", "gfxinfo", "frametimeline":
+			markSet := false
+			fs.Visit(func(f *flag.Flag) {
+				if f.Name == "mark" {
+					markSet = true
+				}
+			})
+			m, manifestErr := readBudgets(root, *budgetsPath)
+			if manifestErr != nil {
+				if !validPositive(hz) || !markSet {
+					return manifestErr
+				}
+			} else {
+				if hz == 0 {
+					p, ok := m.Profiles[*profile]
+					if !ok {
+						return fmt.Errorf("unknown budget profile %q", *profile)
+					}
+					hz = p.RefreshHz
+				}
+				if !markSet {
+					w, ok := m.Workloads[*workload]
+					if !ok {
+						return fmt.Errorf("unknown budget workload %q", *workload)
+					}
+					markFilter = w.Mark
+				}
+			}
+			if !validPositive(hz) {
+				return fmt.Errorf("refresh-hz must be finite and positive, got %g", hz)
+			}
 		}
 
 		var rep *Report
@@ -174,11 +196,7 @@ func run(root string, args []string, out io.Writer) error {
 		default:
 			return fmt.Errorf("unknown output format %q", *format)
 		}
-		if !res.Passed {
-			return fmt.Errorf("perf budget regression: %d of %d metric(s) exceeded budget for %s/%s",
-				res.FailedCount, res.CheckedCount, res.Profile, res.Workload)
-		}
-		return nil
+		return res.budgetError()
 
 	case "compare":
 		fs := flag.NewFlagSet("compare", flag.ContinueOnError)
@@ -236,9 +254,8 @@ func run(root string, args []string, out io.Writer) error {
 		default:
 			return fmt.Errorf("unknown output format %q", *format)
 		}
-		if *failOnBudget && cmp.Evaluation != nil && !cmp.Evaluation.Passed {
-			return fmt.Errorf("perf budget regression: %d metric(s) exceeded budget for %s/%s",
-				cmp.Evaluation.FailedCount, cmp.Profile, cmp.Workload)
+		if *failOnBudget && cmp.Evaluation != nil {
+			return cmp.Evaluation.budgetError()
 		}
 		return nil
 

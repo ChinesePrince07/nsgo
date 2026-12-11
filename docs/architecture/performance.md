@@ -298,6 +298,8 @@ Every budget entry specifies ceilings across:
 - **Subsystem breakdown** (CPU % of one core in `cpu_pct`, per-frame wall time in `stage_time_ms`): `engine` (Go app + core commit), `ipc` (batch hop latency + Android pipe/text round trips), `native_render` (GTK snapshot/paint, Win32/D2D, or Android Java UI thread), `gpu`, and `go_gc`.
 - **Memory, GC, and commit size**: `rss_mb`, `gc` (`pause_p95_ms`, `pause_p99_ms`, `cycles_per_sec`), and `commit` (`items_mean`, `items_p95`, `bytes_mean`).
 
+`perfcheck check` lists unmeasured budgets in text, Markdown and JSON. The `nsgo-fps`, `gfxinfo` and `frametimeline` formats must provide their budgeted frame-time percentiles, dropped-frame percentage and jank percentage. Measurements that depend on trace columns or samples can remain unmeasured. The report's refresh rate must be within 0.2% of the profile's rate.
+
 Entries carry `baseline_status: pending_hardware_capture` until a paired physical-hardware run on HEAD populates them; historical readings cited from `docs/roadmap.md` stay informational and are not treated as current HEAD baselines.
 
 ### Capturing traces and verifying budgets
@@ -307,6 +309,8 @@ Validate the manifest at any time:
 ```sh
 go run ./tools/perfcheck validate
 ```
+
+Ingest reads the budget manifest to get the profile's refresh rate and workload's mark filter. To ingest a raw trace without the manifest, supply both `-refresh-hz` and `-mark` explicitly. An empty mark disables filtering.
 
 Capture and evaluate a Linux, Windows, or Android `-fps` run:
 

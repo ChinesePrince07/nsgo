@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"io"
+	"math"
 	"slices"
 	"strings"
 )
@@ -18,16 +19,26 @@ type MetricCheck struct {
 	Passed   bool    `json:"passed"`
 }
 
+// UnmeasuredMetric records a budget that could not be evaluated.
+type UnmeasuredMetric struct {
+	Name     string  `json:"name"`
+	Unit     string  `json:"unit"`
+	Budget   float64 `json:"budget"`
+	Required bool    `json:"required"`
+}
+
 // EvaluationResult is the outcome of checking a Report against perf-budgets.yaml.
 type EvaluationResult struct {
-	Profile        string        `json:"profile"`
-	Workload       string        `json:"workload"`
-	RefreshHz      float64       `json:"refresh_hz"`
-	BaselineStatus string        `json:"baseline_status"`
-	Passed         bool          `json:"passed"`
-	CheckedCount   int           `json:"checked_count"`
-	FailedCount    int           `json:"failed_count"`
-	Checks         []MetricCheck `json:"checks"`
+	Profile         string             `json:"profile"`
+	Workload        string             `json:"workload"`
+	RefreshHz       float64            `json:"refresh_hz"`
+	BaselineStatus  string             `json:"baseline_status"`
+	Passed          bool               `json:"passed"`
+	CheckedCount    int                `json:"checked_count"`
+	FailedCount     int                `json:"failed_count"`
+	Checks          []MetricCheck      `json:"checks"`
+	Unmeasured      []UnmeasuredMetric `json:"unmeasured,omitempty"`
+	MissingRequired int                `json:"missing_required_count"`
 }
 
 // Evaluate checks all present metrics in rep against the matching (profile, workload)
@@ -41,6 +52,14 @@ func Evaluate(manifest *BudgetManifest, rep *Report) (*EvaluationResult, error) 
 		return nil, fmt.Errorf("no regression budget defined for profile=%q workload=%q", rep.Profile, rep.Workload)
 	}
 
+	// Allow fractional display rates such as 119.88 Hz for a 120 Hz profile.
+	const refreshTolerance = 0.002
+	profile := manifest.Profiles[rep.Profile]
+	if math.Abs(rep.RefreshHz-profile.RefreshHz) > profile.RefreshHz*refreshTolerance {
+		return nil, fmt.Errorf("report refresh_hz %g does not match profile %q refresh_hz %g",
+			rep.RefreshHz, rep.Profile, profile.RefreshHz)
+	}
+
 	res := &EvaluationResult{
 		Profile:        rep.Profile,
 		Workload:       rep.Workload,
@@ -49,8 +68,25 @@ func Evaluate(manifest *BudgetManifest, rep *Report) (*EvaluationResult, error) 
 		Passed:         true,
 	}
 
+	// These formats always produce a frame summary for a successful ingest.
+	// Other fields depend on the available samples or trace columns.
+	frameSummaryRequired := rep.SourceFormat == "nsgo-fps" || rep.SourceFormat == "gfxinfo" ||
+		rep.SourceFormat == "frametimeline"
 	checkMax := func(name, unit string, actual, limit *float64) {
-		if actual == nil || limit == nil {
+		if limit == nil {
+			return
+		}
+		if actual == nil {
+			var required bool
+			switch name {
+			case "frame_time_ms.p50", "frame_time_ms.p95", "frame_time_ms.p99", "dropped_frames_pct", "jank_pct":
+				required = frameSummaryRequired
+			}
+			res.Unmeasured = append(res.Unmeasured, UnmeasuredMetric{Name: name, Unit: unit, Budget: round3(*limit), Required: required})
+			if required {
+				res.MissingRequired++
+				res.Passed = false
+			}
 			return
 		}
 		delta := *actual - *limit
@@ -115,10 +151,22 @@ func Evaluate(manifest *BudgetManifest, rep *Report) (*EvaluationResult, error) 
 	checkMax("commit.items_p95", "items", m.Commit.ItemsP95, budget.Commit.ItemsP95)
 	checkMax("commit.bytes_mean", "B", m.Commit.BytesMean, budget.Commit.BytesMean)
 
-	if res.CheckedCount == 0 {
+	if res.CheckedCount == 0 && res.MissingRequired == 0 {
 		return nil, fmt.Errorf("report for %s/%s contains no metrics matching any budgeted field", rep.Profile, rep.Workload)
 	}
 	return res, nil
+}
+
+func (res *EvaluationResult) budgetError() error {
+	if res.MissingRequired > 0 {
+		return fmt.Errorf("perf budget evaluation is missing %d required metric(s) for %s/%s",
+			res.MissingRequired, res.Profile, res.Workload)
+	}
+	if !res.Passed {
+		return fmt.Errorf("perf budget regression: %d of %d metric(s) exceeded budget for %s/%s",
+			res.FailedCount, res.CheckedCount, res.Profile, res.Workload)
+	}
+	return nil
 }
 
 // ComparisonRow compares one metric of NSGo against one or more comparators
@@ -233,8 +281,8 @@ func formatEvaluationText(w io.Writer, res *EvaluationResult) {
 	if !res.Passed {
 		status = "FAIL"
 	}
-	fmt.Fprintf(w, "%s  profile=%s workload=%s refresh=%.0fHz checked=%d failed=%d\n",
-		status, res.Profile, res.Workload, res.RefreshHz, res.CheckedCount, res.FailedCount)
+	fmt.Fprintf(w, "%s  profile=%s workload=%s refresh=%.0fHz checked=%d failed=%d unmeasured=%d\n",
+		status, res.Profile, res.Workload, res.RefreshHz, res.CheckedCount, res.FailedCount, len(res.Unmeasured))
 	for _, c := range res.Checks {
 		mark := "PASS"
 		if !c.Passed {
@@ -242,6 +290,9 @@ func formatEvaluationText(w io.Writer, res *EvaluationResult) {
 		}
 		fmt.Fprintf(w, "  [%s] %-28s actual=%8.2f %-5s budget=%8.2f %-5s delta=%+8.2f (%+.1f%%)\n",
 			mark, c.Name, c.Actual, c.Unit, c.Budget, c.Unit, c.Delta, c.DeltaPct)
+	}
+	for _, c := range res.Unmeasured {
+		fmt.Fprintf(w, "  [%s] %-28s budget=%8.2f %-5s\n", c.status(), c.Name, c.Budget, c.Unit)
 	}
 }
 
@@ -261,6 +312,16 @@ func formatEvaluationMarkdown(w io.Writer, res *EvaluationResult) {
 		fmt.Fprintf(w, "| `%s` | %.2f %s | %.2f %s | %+.2f %s (%+.1f%%) | %s |\n",
 			c.Name, c.Actual, c.Unit, c.Budget, c.Unit, c.Delta, c.Unit, c.DeltaPct, st)
 	}
+	for _, c := range res.Unmeasured {
+		fmt.Fprintf(w, "| `%s` | — | %.2f %s | — | %s |\n", c.Name, c.Budget, c.Unit, c.status())
+	}
+}
+
+func (m UnmeasuredMetric) status() string {
+	if m.Required {
+		return "MISSING REQUIRED"
+	}
+	return "UNMEASURED"
 }
 
 func formatComparisonMarkdown(w io.Writer, cmp *ComparisonReport) {
